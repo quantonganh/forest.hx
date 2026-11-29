@@ -4,6 +4,7 @@
 (require "helix/static.scm")
 (require "helix/ext.scm")
 (require (prefix-in helix. "helix/commands.scm"))
+(require (prefix-in ghosterm. "ghosterm/ghosterm.scm"))
 (require "notify/notify.scm")
 (require "glyph/glyph.scm")
 
@@ -70,6 +71,7 @@
 (define *forest-cursor* 0)
 (define *forest-window-start* 0)
 (define *forest-visible-height* 30)
+(define *forest-last-visible-height* #f)
 (define *forest-directories* (hash))
 (define *forest-query* "")
 (define *forest-all-entries* '())
@@ -547,6 +549,19 @@
 
 (define (forest-active-count)
   (if (forest-searching?) (length *forest-search-tree*) (length *forest-tree*)))
+
+(define (forest-sync-visible-height!)
+  (define n (forest-active-count))
+  (define max-start (max 0 (- n *forest-visible-height*)))
+  (unless (equal? *forest-last-visible-height* *forest-visible-height*)
+    (set! *forest-last-visible-height* *forest-visible-height*)
+    (cond
+      [(> *forest-window-start* max-start)
+       (set! *forest-window-start* max-start)]
+      [(< *forest-cursor* *forest-window-start*)
+       (set! *forest-window-start* *forest-cursor*)]
+      [(>= *forest-cursor* (+ *forest-window-start* *forest-visible-height*))
+       (set! *forest-window-start* (max 0 (- *forest-cursor* (- *forest-visible-height* 1))))])))
 
 (define (forest-cursor-top!)
   (set! *forest-cursor* 0)
@@ -1033,9 +1048,8 @@
   (pop-last-component-by-name! "forest-bg")
   (enqueue-thread-local-callback
    (lambda ()
-     (if (equal? *forest-side* 'right)
-         (set-editor-clip-right! 0)
-         (set-editor-clip-left! 0)))))
+     (set-editor-clip-left! 0)
+     (set-editor-clip-right! (ghosterm.terminal-right-dock-size)))))
 
 (define (forest-wider!)
   (set! *forest-width* (min *forest-max-width* (+ *forest-width* 2)))
@@ -1366,14 +1380,28 @@
 (define (forest-panel-x0 rect w)
   (if (equal? *forest-side* 'right) (- (area-width rect) w) 0))
 
+(define (forest-visible-rect rect)
+  (area (area-x rect)
+        (area-y rect)
+        (max 0 (- (area-width rect) (ghosterm.terminal-right-dock-size)))
+        (max 1 (- (area-height rect) (ghosterm.terminal-bottom-dock-size)))))
+
 (define (forest-render-bg state rect frame)
-  (define w (min *forest-width* (area-width rect)))
-  (define h (area-height rect))
-  (define x0 (forest-panel-x0 rect w))
+  (define visible (forest-visible-rect rect))
+  (define right-dock (- (area-width rect) (area-width visible)))
+  (define w (min *forest-width* (area-width visible)))
+  (define h (area-height visible))
+  (define x0 (+ (area-x visible) (forest-panel-x0 visible w)))
+  (define y0 (area-y visible))
   (set! *forest-visible-height* (max 1 (- h *forest-search-height*)))
+  (forest-sync-visible-height!)
   (if (equal? *forest-side* 'right)
-      (set-editor-clip-right! w)
-      (set-editor-clip-left! w))
+      (begin
+        (set-editor-clip-right! (+ right-dock w))
+        (set-editor-clip-left! 0))
+      (begin
+        (set-editor-clip-left! w)
+        (set-editor-clip-right! right-dock)))
 
   ;; theme components
   (define bg-style (forest-panel-bg-style))
@@ -1394,16 +1422,16 @@
         (forest-dim-bg (style-bg raw-hl-style dir-color) base-bg-color 55)))
 
   ;; no border for cleaner look
-  (define panel-area (area x0 0 w h))
+  (define panel-area (area x0 y0 w h))
   (buffer/clear-with frame panel-area bg-style)
 
-  (forest-render-titled-box! frame x0 0 w *forest-search-height*
+  (forest-render-titled-box! frame x0 y0 w *forest-search-height*
                              bg-style bg-style "Explorer" (style-with-bold text-style))
-  (frame-set-string! frame (+ x0 1) 1
+  (frame-set-string! frame (+ x0 1) (+ y0 1)
                      (forest-truncate (string-append *forest-search-prompt* *forest-query*) (- w 2))
                      text-style)
 
-  (define list-y0 *forest-search-height*)
+  (define list-y0 (+ y0 *forest-search-height*))
   ;; 1-column left padding so the cursor (parked at x0) doesn't sit right
   ;; on top of the root dir's ▶/▼ marker
   (define content-x0 (+ x0 1))
@@ -1454,11 +1482,13 @@
 ;; just browsing, not typing) so the editor's cursor doesn't stay visible
 ;; and blinking behind the panel
 (define (forest-cursor-fn-fg state area)
-  (let* ([w (min *forest-width* (area-width area))]
-         [x0 (forest-panel-x0 area w)])
+  (define visible (forest-visible-rect area))
+  (let* ([w (min *forest-width* (area-width visible))]
+         [x0 (+ (area-x visible) (forest-panel-x0 visible w))]
+         [y0 (area-y visible)])
     (if *forest-typing?*
-        (position 1 (+ x0 1 (string-length *forest-search-prompt*) (string-length *forest-query*)))
-        (position (+ *forest-search-height* (- *forest-cursor* *forest-window-start*)) x0))))
+        (position (+ y0 1) (+ x0 1 (string-length *forest-search-prompt*) (string-length *forest-query*)))
+        (position (+ y0 *forest-search-height* (- *forest-cursor* *forest-window-start*)) x0))))
 
 (define (forest-handle-event-typing state event)
   (define ch (key-event-char event))
@@ -1558,14 +1588,13 @@
     [*forest-typing?* (forest-handle-event-typing state event)]
     [else (forest-handle-event-command state event)]))
 
-(define (forest-dock-placement _) (dock *forest-side* *forest-width* 0))
+(define (forest-focused? _) *forest-focused*)
 
 (define (forest-make-bg-component)
   (new-component! "forest-bg"
                   (ForestBgState)
                   forest-render-bg
-                  (hash "handle_event" forest-handle-event-bg
-                        "placement" forest-dock-placement)))
+                  (hash "handle_event" forest-handle-event-bg)))
 
 (define (forest-make-fg-component)
   (new-component! "forest-fg"
@@ -1573,7 +1602,7 @@
                   forest-render-fg
                   (hash "handle_event" forest-handle-event-fg
                         "cursor" forest-cursor-fn-fg
-                        "placement" forest-dock-placement)))
+                        "focused" forest-focused?)))
 
 (define (forest-snacks-open!)
   (cond
