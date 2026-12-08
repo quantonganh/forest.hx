@@ -90,6 +90,7 @@
 (provide forest-configure!)
 (provide forest-set-style!)
 (provide forest-switch-to-editor!)
+(provide forest-unfocus!)
 
 ;;@doc
 ;; Set whic side the file tree renders on
@@ -1045,11 +1046,7 @@
   (set! *forest-active* #f)
   (set! *forest-focused* #f)
   (pop-last-component-by-name! "forest-fg")
-  (pop-last-component-by-name! "forest-bg")
-  (enqueue-thread-local-callback
-   (lambda ()
-     (set-editor-clip-left! 0)
-     (set-editor-clip-right! (ghosterm.terminal-right-dock-size)))))
+  (pop-last-component-by-name! "forest-bg"))
 
 (define (forest-wider!)
   (set! *forest-width* (min *forest-max-width* (+ *forest-width* 2)))
@@ -1380,28 +1377,23 @@
 (define (forest-panel-x0 rect w)
   (if (equal? *forest-side* 'right) (- (area-width rect) w) 0))
 
+;; Dock rects span the full height, but the bottom terminal overlays the
+;; bottom of the screen. Keep the tree the same height as the editor area
+;; so it never renders underneath the terminal.
 (define (forest-visible-rect rect)
   (area (area-x rect)
         (area-y rect)
-        (max 0 (- (area-width rect) (ghosterm.terminal-right-dock-size)))
+        (area-width rect)
         (max 1 (- (area-height rect) (ghosterm.terminal-bottom-dock-size)))))
 
 (define (forest-render-bg state rect frame)
   (define visible (forest-visible-rect rect))
-  (define right-dock (- (area-width rect) (area-width visible)))
   (define w (min *forest-width* (area-width visible)))
   (define h (area-height visible))
   (define x0 (+ (area-x visible) (forest-panel-x0 visible w)))
   (define y0 (area-y visible))
   (set! *forest-visible-height* (max 1 (- h *forest-search-height*)))
   (forest-sync-visible-height!)
-  (if (equal? *forest-side* 'right)
-      (begin
-        (set-editor-clip-right! (+ right-dock w))
-        (set-editor-clip-left! 0))
-      (begin
-        (set-editor-clip-left! w)
-        (set-editor-clip-right! right-dock)))
 
   ;; theme components
   (define bg-style (forest-panel-bg-style))
@@ -1483,12 +1475,12 @@
 ;; and blinking behind the panel
 (define (forest-cursor-fn-fg state area)
   (define visible (forest-visible-rect area))
-  (let* ([w (min *forest-width* (area-width visible))]
-         [x0 (+ (area-x visible) (forest-panel-x0 visible w))]
-         [y0 (area-y visible)])
-    (if *forest-typing?*
-        (position (+ y0 1) (+ x0 1 (string-length *forest-search-prompt*) (string-length *forest-query*)))
-        (position (+ y0 *forest-search-height* (- *forest-cursor* *forest-window-start*)) x0))))
+  (define w (min *forest-width* (area-width visible)))
+  (define x0 (+ (area-x visible) (forest-panel-x0 visible w)))
+  (define y0 (area-y visible))
+  (if *forest-typing?*
+      (position (+ y0 1) (+ x0 1 (string-length *forest-search-prompt*) (string-length *forest-query*)))
+      (position (+ y0 *forest-search-height* (- *forest-cursor* *forest-window-start*)) x0)))
 
 (define (forest-handle-event-typing state event)
   (define ch (key-event-char event))
@@ -1540,13 +1532,13 @@
 
     ;; escalating escape: 1st (while typing) stops typing but keeps the
     ;; filtered tree, 2nd clears the filter back to the full tree, 3rd
-    ;; finally leaves focus to the editor
+    ;; finally leaves focus to the editor (keeps explorer open/hidden state)
     [(and (key-event-escape? event) (forest-searching?))
      (forest-clear-search!)
      event-result/consume]
     [(key-event-escape? event)
      (forest-switch-to-editor!)
-     event-result/close] ; pops fg only; bg stays visible
+     event-result/consume]
 
     [(and (char? ch) (equal? ch #\/))
      (forest-enter-search!)
@@ -1590,11 +1582,16 @@
 
 (define (forest-focused? _) *forest-focused*)
 
+(define (forest-placement _state)
+  (dock *forest-side* *forest-width* #:order 2))
+
 (define (forest-make-bg-component)
   (new-component! "forest-bg"
                   (ForestBgState)
                   forest-render-bg
-                  (hash "handle_event" forest-handle-event-bg)))
+                  (hash "handle_event" forest-handle-event-bg
+                        "placement" forest-placement
+                        "restore" 'forest-restore!)))
 
 (define (forest-make-fg-component)
   (new-component! "forest-fg"
@@ -1602,7 +1599,21 @@
                   forest-render-fg
                   (hash "handle_event" forest-handle-event-fg
                         "cursor" forest-cursor-fn-fg
-                        "focused" forest-focused?)))
+                        "focused" forest-focused?
+                        "placement" forest-placement
+                        "restore" 'forest-restore!)))
+
+;; Restore entrypoint for Helix config reloads.
+;; Helix removes Steel components and resets editor clipping on reload.
+;; Forest UI state lives in Scheme globals, so recreate components when active.
+(define (forest-restore!)
+  (when *forest-active*
+    (pop-last-component-by-name! "forest-fg")
+    (pop-last-component-by-name! "forest-bg")
+    (push-component! (forest-make-bg-component))
+    (when *forest-focused*
+      (push-component! (forest-make-fg-component)))
+    (helix.redraw)))
 
 (define (forest-snacks-open!)
   (cond
@@ -1632,6 +1643,10 @@
      ;; forth. R re-runs it explicitly when it's actually needed.
      (set! *forest-focused* #t)
      (forest-reveal-current-file!)
+     ;; Rebuild components if they were lost (e.g. after :config-reload).
+     (pop-last-component-by-name! "forest-fg")
+     (pop-last-component-by-name! "forest-bg")
+     (push-component! (forest-make-bg-component))
      (push-component! (forest-make-fg-component))]))
 
 (define *forest-mini-min-w* 14)
